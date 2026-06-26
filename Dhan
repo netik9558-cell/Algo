@@ -1,0 +1,121 @@
+pip install dhanhq
+pip install yfinance pandas ta-lib pandas_ta pytz
+import yfinance as yf
+import pandas as pd
+import pandas_ta as ta
+import datetime
+import time
+import pytz
+import sys
+
+# ========================= CONFIG =========================
+STOCK = "RELIANCE.NS"  # Change to your stock, e.g., "HDFCBANK.NS", "INFY.NS"
+BUDGET = 6000          # Total capital
+RISK_PER_TRADE = 0.02  # Risk 2% of capital per trade (₹120 max loss)
+STOP_LOSS_PCT = 0.015  # 1.5% stop loss
+TARGET_PCT = 0.03      # 3% target (adjust based on backtesting)
+RSI_PERIOD = 14
+EMA_PERIOD = 20
+RSI_OVERSOLD = 30
+RSI_OVERBOUGHT = 70
+
+INTERVAL = "5m"        # 5-minute candles (yfinance supports 1m,2m,5m,15m etc. for recent days)
+# =======================================================
+
+ist = pytz.timezone('Asia/Kolkata')
+
+def is_trading_day_and_time():
+    now = datetime.datetime.now(ist)
+    weekday = now.weekday()  # 0=Mon ... 4=Fri
+    if weekday > 4:  # Weekend
+        return False
+    
+    market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    market_close = now.replace(hour=15, minute=0, second=0, microsecond=0)
+    
+    return market_open <= now <= market_close
+
+def get_current_data():
+    """Fetch recent intraday data"""
+    try:
+        data = yf.download(STOCK, period="5d", interval=INTERVAL, progress=False)
+        if data.empty:
+            return None
+        return data
+    except Exception as e:
+        print(f"Data fetch error: {e}")
+        return None
+
+def calculate_indicators(df):
+    df['EMA'] = ta.ema(df['Close'], length=EMA_PERIOD)
+    df['RSI'] = ta.rsi(df['Close'], length=RSI_PERIOD)
+    return df
+
+def get_position_size(current_price):
+    """Calculate shares based on risk"""
+    max_risk_amount = BUDGET * RISK_PER_TRADE
+    stop_loss_amount = current_price * STOP_LOSS_PCT
+    shares = int(max_risk_amount / stop_loss_amount)
+    # Ensure affordable
+    max_affordable = int(BUDGET * 0.9 / current_price)  # Keep buffer
+    return min(shares, max_affordable)
+
+def main():
+    print(f"Starting intraday bot for {STOCK} | Budget: ₹{BUDGET}")
+    position = None  # None, 'LONG'
+    entry_price = 0
+    
+    while True:
+        if not is_trading_day_and_time():
+            print("Market closed. Sleeping...")
+            time.sleep(60)
+            continue
+        
+        data = get_current_data()
+        if data is None or len(data) < max(RSI_PERIOD, EMA_PERIOD) + 10:
+            print("Insufficient data. Retrying...")
+            time.sleep(30)
+            continue
+        
+        df = calculate_indicators(data.copy())
+        latest = df.iloc[-1]
+        prev = df.iloc[-2]
+        
+        current_price = latest['Close']
+        print(f"{datetime.datetime.now(ist).strftime('%H:%M')} | Price: ₹{current_price:.2f} | RSI: {latest['RSI']:.2f} | EMA: {latest['EMA']:.2f}")
+        
+        # Strategy logic
+        if position is None:
+            # Buy signal
+            if (latest['RSI'] < RSI_OVERSOLD and 
+                latest['Close'] > latest['EMA'] and 
+                prev['RSI'] >= RSI_OVERSOLD):  # Crossover
+                qty = get_position_size(current_price)
+                if qty > 0:
+                    estimated_cost = qty * current_price
+                    if estimated_cost <= BUDGET * 0.95:
+                        print(f"*** BUY SIGNAL *** Qty: {qty} @ ₹{current_price:.2f}")
+                        # TODO: Integrate broker order here, e.g., kite.place_order(...)
+                        position = 'LONG'
+                        entry_price = current_price
+                        # Simulate for demo
+                        # position = 'LONG'  # comment out for live
+        else:
+            # Check exit
+            profit_pct = (current_price - entry_price) / entry_price
+            if (latest['RSI'] > RSI_OVERBOUGHT and latest['Close'] < latest['EMA']) or \
+               profit_pct >= TARGET_PCT or profit_pct <= -STOP_LOSS_PCT:
+                print(f"*** SELL SIGNAL *** @ ₹{current_price:.2f} | P/L: {profit_pct*100:.2f}%")
+                # TODO: Place sell order
+                position = None
+                entry_price = 0
+        
+        time.sleep(60)  # Check every minute (adjust for interval)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Bot stopped by user.")
+    except Exception as e:
+        print(f"Error: {e}")
